@@ -111,9 +111,12 @@ label.f.bad input{border-color:var(--out)}
 .sw i:after{content:"";position:absolute;width:24px;height:24px;border-radius:50%;background:#fff;top:3px;left:3px;transition:left .15s;box-shadow:0 1px 3px rgba(0,0,0,.35)}
 .sw.on i{background:var(--main)}.sw.on i:after{left:23px}
 .photo{width:100%;max-height:320px;object-fit:contain;border-radius:14px;background:var(--card);display:block;margin-bottom:12px}
-.chips{display:flex;flex-wrap:wrap;margin:-8px -4px 12px}
-.chip{min-height:44px;margin:4px;padding:6px 16px;border-radius:22px;background:var(--glass);color:var(--on);font-weight:500;max-width:100%;overflow-wrap:anywhere}
-.chip.on{background:var(--btn);color:var(--btn-ink);font-weight:600}
+.combo{position:relative}
+#gl{position:absolute;left:0;right:0;top:86px;z-index:5;background:var(--card);color:var(--ink);border:1.5px solid var(--line);border-radius:12px;max-height:230px;overflow-y:auto;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+#gl button{display:block;width:100%;min-height:50px;padding:10px 14px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#gl button:first-child{border-top:0}
+#gl button:active{background:var(--tint)}
+#gl[hidden],#gl button[hidden]{display:none}
 .err{color:var(--out-ink);background:var(--out-bg);border:1.5px solid var(--on-soft);border-radius:12px;padding:10px 14px;margin:0 0 12px;font-weight:500}
 .nt{width:100%;border:0;border-radius:14px 14px 0 0;color:var(--ink);background:var(--card);outline:0;font-size:22px;font-weight:600;padding:14px 16px 6px;display:block}
 .nb{width:100%;border:0;border-radius:0 0 14px 14px;color:var(--ink);background:var(--card);outline:0;resize:none;min-height:60vh;padding:6px 16px 16px;display:block;line-height:1.5}
@@ -449,7 +452,7 @@ const V = {
     <dl class="dl"><div><dt>Son yedek</dt><dd>${db.backupAt?fmt(iso(new Date(db.backupAt))):'Hiç alınmadı'}</dd></div></dl>
     <button class="btn" ${act('backup')}>Yedek al</button><button class="btn alt" ${act('restore')}>Yedekten geri yükle</button>
     ${syncBox()}<h2><span>Bildirimler</span></h2>${N&&!N.canNotify()?`<p class="hint">Bildirim izni kapalı, hatırlatmalar gelmez.</p><button class="btn alt" ${act('askNotify')}>Bildirimlere izin ver</button>`:`<p class="hint">Saat vermediğin görevler ve dönem hatırlatmaları sabah 09:00'da gelir.</p>`}
-    <h2><span>Sürüm</span></h2><p class="hint">Ajandam 1.4. Yeni sürümler GitHub'dan kendiliğinden iner ve sonraki açılışta kullanılır. </p>${N?`<button class="btn alt" ${act('checkUpdate')}>Güncellemeyi denetle</button>`:''}</main>`;
+    <h2><span>Sürüm</span></h2><p class="hint">Ajandam 1.5. Yeni sürümler GitHub'dan kendiliğinden iner ve sonraki açılışta kullanılır. </p>${N?`<button class="btn alt" ${act('checkUpdate')}>Güncellemeyi denetle</button>`:''}</main>`;
   },
   form(r){ return FORM[F.kind](r); }
 };
@@ -501,7 +504,7 @@ const FORM = {
   item(){
     const v = F.val, s = db.sections.find(x=>x.id===v.sec), pic = F.newPhoto ? 'data:image/jpeg;base64,'+F.newPhoto : v.photo && photo(v.photo);
     const gs = [...new Set(db.items.filter(i=>i.sec===v.sec&&i.kind===v.kind&&i.group).map(i=>i.group))];
-    const grp = field('group','Grup',v.group,{hint:v.kind==='b'?'İstersen yaz. Örneğin: Vidalar':'İstersen yaz. Örneğin: Elektrikli aletler'})+(gs.length?`<div class="chips" role="group" aria-label="Kayıtlı gruplar">${gs.sort((a,b)=>a.localeCompare(b,'tr')).map(g=>`<button type="button" class="chip ${g===v.group?'on':''}" aria-pressed="${g===v.group}" ${act('grp',g)}>${E(g)}</button>`).join('')}</div>`:'');
+    const grp = `<div class="combo">${field('group','Grup',v.group,{hint:v.kind==='b'?'İstersen yaz. Örneğin: Vidalar':'İstersen yaz. Örneğin: Elektrikli aletler'})}<div id="gl" hidden>${gs.sort((a,b)=>a.localeCompare(b,'tr')).map(g=>`<button type="button" ${act('grp',g)}>${E(g)}</button>`).join('')}</div></div>`;
     const ph = `${pic?`<img class="photo" src="${pic}" alt="Seçilen fotoğraf">`:''}<div class="two" style="margin-bottom:16px"><button type="button" class="btn alt" style="margin:0" ${act('pick','cam')}>${ic('cam')}Fotoğraf çek</button><button type="button" class="btn alt" style="margin:0" ${act('pick','gal')}>Galeriden seç</button></div>${pic?`<button type="button" class="btn del" style="margin:-8px 0 12px" ${act('noPhoto')}>Fotoğrafı kaldır</button>`:''}`;
     const bm = `<div class="two">${field('brand','Marka',v.brand)}${field('model','Model',v.model)}</div>`;
     const sec = db.sections.length>1?`<label class="f"><span>Bölüm</span><select name="sec">${db.sections.map(x=>`<option value="${x.id}" ${x.id===v.sec?'selected':''}>${E(x.name)}</option>`).join('')}</select></label>`:'';
@@ -547,7 +550,16 @@ function submitForm(){
   F = null; draft(false); stack.pop(); save(); render(); toast('Kaydedildi');
   if (ask && N && !N.canNotify()) N.askNotify();
 }
-function markGroup(){ const v = document.querySelector('#form [name=group]').value.trim(); document.querySelectorAll('.chip').forEach(b => { const on = b.dataset.x===v; b.classList.toggle('on',on); b.setAttribute('aria-pressed',on); }); }
+/* Kayıtlı grup listesi: kutuya dokununca açılır, yazdıkça daralır, seçince kapanır */
+function openGroups(all){
+  const q = document.querySelector('#form [name=group]').value, l = document.getElementById('gl'); let n = 0;
+  for (const b of l.children) { b.hidden = !(all || !q.trim() || hit(q,b.dataset.x)); if (!b.hidden) n++; }
+  l.hidden = !n;
+}
+const closeGroups = () => { const l = document.getElementById('gl'); if (l) l.hidden = true; };
+document.addEventListener('focusin', e => { if (e.target.name==='group') openGroups(true); });
+document.addEventListener('focusout', e => { if (e.target.name==='group') closeGroups(); });
+document.addEventListener('mousedown', e => { if (e.target.closest('#gl')) e.preventDefault(); }); // dokununca kutu odağı kaybedip liste kapanmasın
 let picking = 0;
 function pick(mode){
   readForm(); draft(true);
@@ -607,7 +619,7 @@ const A = {
     sheet('Kaç adet aldın?',`<label class="f"><span>${E([i.size,i.name].filter(Boolean).join(' '))}</span><input id="bq" type="number" inputmode="numeric" min="1" value=""><em>Elindeki ${tr(i.qty)} adedin üzerine eklenir.</em></label>`,[['Stoğa ekle',()=>{ const n = Math.floor(+document.getElementById('bq').value||0); if (n<1) return true; withUndo(`${n} adet eklendi`,()=>{ find('items',x).qty += n; }); }],['Vazgeç',()=>{},'alt']]); document.getElementById('bq').focus(); },
   sw(x){ readForm(); F.val[x] = !F.val[x]; render(true); },
   mode(x){ readForm(); F.val.mode = x; render(true); }, fst(x){ readForm(); F.val.st = x; render(true); },
-  grp(x){ const i = document.querySelector('#form [name=group]'); i.value = i.value.trim()===x ? '' : x; markGroup(); },
+  grp(x){ const i = document.querySelector('#form [name=group]'); i.value = x; closeGroups(); i.blur(); },
   pick(x){ pick(x); }, noPhoto(){ readForm(); F.newPhoto=''; F.val.photo=''; render(true); },
   sheet(x){ const f = sheetFns[x]; if (f && document.getElementById('bq')) { if (f()!==true) closeSheet(); } else { closeSheet(); f && f(); } },
   undo(){ const f = undoFn; $toast.className=''; undoFn=null; f && f(); },
@@ -662,13 +674,14 @@ function render(keep){
 }
 document.addEventListener('click', e => {
   if (e.target===$sheet) return closeSheet();
+  if (e.target.name==='group' && document.getElementById('gl').hidden) openGroups(true);
   const b = e.target.closest('[data-a]'); if (!b) return;
   A[b.dataset.a](b.dataset.x, b.dataset.y, b.dataset.z, b);
 });
 document.addEventListener('submit', e => { e.preventDefault(); submitForm(); });
 document.addEventListener('input', e => {
   const r = cur();
-  if (e.target.name==='group') markGroup();
+  if (e.target.name==='group') openGroups();
   if (e.target.id==='q'){ r.q = e.target.value; const g = $app.querySelector('.tabs'); if (g) g.classList.toggle('off',!!r.q.trim()); document.getElementById('res').innerHTML = r.v==='search'?searchBody(r.q):sectionBody(r); }
   if (e.target.id==='nt'||e.target.id==='nb'){ const n = find('notes',r.id); if (n) { n[e.target.id==='nt'?'title':'body'] = e.target.value; n.ts = Date.now(); clearTimeout(render.s); render.s = setTimeout(save,400); } }
 });
