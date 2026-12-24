@@ -85,6 +85,7 @@ h2 button{color:var(--on);text-decoration:underline;text-underline-offset:3px;fo
 .empty{background:var(--card);border-radius:14px;padding:18px;color:var(--soft)}
 .empty b{display:block;color:var(--ink);font-weight:600;margin-bottom:4px}
 .btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:52px;border-radius:13px;font-weight:600;padding:8px 16px;background:var(--btn);color:var(--btn-ink);margin-top:12px;text-align:center}
+.btn[disabled]{opacity:.6}
 .btn.alt{background:var(--glass);color:var(--on)}
 .btn.del{background:none;color:var(--on-soft)}
 .small{min-height:44px;padding:0 14px;border-radius:11px;background:var(--tint);color:var(--main);font-weight:600;flex:none}
@@ -135,7 +136,8 @@ const store = {
   putPhoto(id, b){ if (N) return N.putPhoto(id, b); mem['p'+id] = b; return true; }
 };
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-const blank = () => ({ v:1, notes:[], todos:[], periods:[], sections:[{ id:'atolye', name:'Atölyem', a:'Aletler', b:'Malzemeler' }], items:[], backupAt:0 });
+const COLS = ['notes','todos','periods','sections','items'];
+const blank = () => ({ v:1, notes:[], todos:[], periods:[], sections:[{ id:'atolye', name:'Atölyem', a:'Aletler', b:'Malzemeler' }], items:[], del:{}, backupAt:0 });
 let db = blank(), loadFailed = false;
 (() => {
   const s = store.load();
@@ -153,11 +155,114 @@ function clean(d){
   if (arr(d.sections).length) b.sections = arr(d.sections).map(s => ({ id:id(s.id), name:str(s.name)||'Bölüm', a:str(s.a)||'Eşyalar', b:str(s.b)||'Malzemeler' }));
   b.items = arr(d.items).map(i => ({ id:id(i.id), sec:b.sections.some(s=>s.id===i.sec)?i.sec:b.sections[0].id, kind:i.kind==='b'?'b':'a', name:str(i.name), group:str(i.group), brand:str(i.brand), model:str(i.model), size:str(i.size), note:str(i.note),
     photo:/^[\w-]{1,40}$/.test(i.photo)?i.photo:'', mode:i.mode==='adet'?'adet':'durum', st:['var','az','yok'].includes(i.st)?i.st:'var', qty:Math.max(0,Math.floor(+i.qty||0)), min:Math.max(0,Math.floor(+i.min||0)) }));
+  for (const c of COLS){ const t = new Map(arr(d[c]).map(x=>[x.id,+x.m||0])); b[c].forEach(x=>{ x.m = t.get(x.id)||0; }); }
+  if (d.del && typeof d.del==='object') for (const k in d.del) if (/^[\w-]{1,40}$/.test(k) && +d.del[k]>0) b.del[k] = +d.del[k];
   b.backupAt = +d.backupAt||0;
   return b;
 }
+/* ---------- değişiklik izleme ve eşitleme ---------- */
+const SCHEMA = 1; // kayıt alanları değişirse artar: eski sürüm yeni veriyi bozmasın
+let snap = {};
+const bare = x => JSON.stringify({ ...x, m:0 });
+const takeSnap = () => { snap = {}; const d = clean(db); for (const c of COLS) for (const x of d[c]) snap[x.id] = bare(x); };
+/* Kaydederken neyin değiştiğini bulur: değişene zaman damgası, silinene iz bırakır */
+function stamp(){
+  const d = clean(db), now = Date.now(), seen = {};
+  for (const c of COLS){
+    const live = new Map(db[c].map(x=>[x.id,x]));
+    for (const x of d[c]){ seen[x.id] = 1; if (snap[x.id]!==bare(x)){ const l = live.get(x.id); if (l) l.m = Math.max(now,(+l.m||0)+1,(db.del[x.id]||0)+1); delete db.del[x.id]; snap[x.id] = bare(x); } }
+  }
+  for (const id in snap) if (!seen[id]) { db.del[id] = now; delete snap[id]; }
+}
+/* Gönderilecek hal: sıralı ve temiz, iki cihazda aynı veri aynı metni verir */
+function canon(src){
+  const d = clean(src), o = { schema:SCHEMA };
+  for (const c of COLS) o[c] = d[c].filter(x => c!=='notes' || x.title.trim() || x.body.trim()).sort((a,b)=>a.id<b.id?-1:1);
+  o.del = {}; Object.keys(d.del).sort().forEach(k => { o.del[k] = d.del[k]; });
+  return JSON.stringify(o);
+}
+/* Kayıt kayıt birleştirir: son değişiklik kazanır, silme de bir değişikliktir */
+function merge(a, b){
+  const o = clean(a), r = clean(b);
+  for (const k in r.del) o.del[k] = Math.max(o.del[k]||0, r.del[k]);
+  for (const c of COLS){
+    const m = new Map(o[c].map(x=>[x.id,x]));
+    for (const x of r[c]){ const y = m.get(x.id); if (!y || x.m>y.m || (x.m===y.m && JSON.stringify(x)>JSON.stringify(y))) m.set(x.id,x); }
+    o[c] = [...m.values()].filter(x => !(o.del[x.id] >= x.m && o.del[x.id]));
+  }
+  for (const c of COLS) for (const x of o[c]) delete o.del[x.id];
+  return clean(o);
+}
+const S = { on:!!(N && N.syncOn && N.syncOn()), busy:0, remote:null, state:'', at:0, next:0, photoAt:0 };
+const SYNC_ERR = { internet:'İnternete ya da GitHub\'a ulaşılamıyor. Bağlantı gelince kendiliğinden devam eder.', anahtar:'GitHub anahtarı geçersiz ya da süresi dolmuş. Eşitlemeyi yeni anahtarla yeniden kur.', izin:'Anahtarın bu depoya yazma izni yok. Contents izni Read and write olmalı.', parola:'Eşitleme parolası yanlış.', depo:'Depo bulunamadı. Adını ve anahtarın bu depoya izinli olduğunu denetle.', acik:'Bu depo herkese açık. Gizli (Private) bir depo kullan.', surum:'Öbür cihazdaki uygulama daha yeni. Bu cihazda da güncelle.', hata:'Eşitleme yapılamadı. Bu cihazda Android 8 ya da üstü gerekir, öyleyse yeniden dene.' };
+const photoIds = () => [...new Set(db.items.map(i=>i.photo).filter(Boolean))];
+function tick(force){
+  if (!S.on || loadFailed) return;
+  if (document.hidden && (S.remote===null || canon(db)===S.remote)) return; // arka planda yalnızca bekleyen değişiklik gönderilir
+  if ((S.busy && Date.now()-S.busy<120000) || (!force && Date.now()<S.next)) return;
+  S.busy = Date.now(); N.syncPull();
+}
+function syncEnd(state){
+  const was = S.state; S.busy = 0; S.state = state;
+  if (state==='tamam') { S.at = Date.now(); S.next = 0; } else S.next = Date.now()+30000;
+  if (state!=='tamam' && state!=='internet' && was!==state) toast(SYNC_ERR[state]||SYNC_ERR.hata);
+  if (cur().v==='settings' && (was!==state || S.manual)) render(true);
+  if (S.manual) { S.manual = 0; if (state==='tamam') toast('Eşitlendi'); else toast(SYNC_ERR[state]||SYNC_ERR.hata); }
+}
+/* Yazarken ekranı elinden almadan yeniler */
+function refresh(){
+  const a = document.activeElement, v = cur().v;
+  if (a && a.id==='q') { document.getElementById('res').innerHTML = v==='search'?searchBody(cur().q||''):sectionBody(cur()); return; }
+  if (v==='form' || (a && (a.id==='nt'||a.id==='nb'))) return;
+  render(true);
+}
+window.onPull = (state, data) => {
+  if (!S.on) { S.busy = 0; return; }
+  if (state==='bos') S.remote = '';
+  else if (state==='yeni') {
+    let r; try { r = JSON.parse(data); if (r.schema>SCHEMA) return syncEnd('surum'); S.remote = canon(r); } catch(e){ return syncEnd('hata'); }
+    stamp();
+    const before = canon(db), m = merge(db,r);
+    if (canon(m)!==before) {
+      const draftNote = cur().v==='note' && db.notes.find(n=>n.id===cur().id && !n.title.trim() && !n.body.trim());
+      m.backupAt = db.backupAt; db = m; if (draftNote && !db.notes.some(n=>n.id===draftNote.id)) db.notes.push(draftNote);
+      if (undoFn) { $toast.className = ''; undoFn = null; } // geri alma öbür cihazdan geleni silmesin
+      takeSnap(); store.save(JSON.stringify(db)); syncReminders(); refresh();
+    }
+  }
+  else if (state!=='ayni') return syncEnd(state);
+  const changed = canon(db)!==S.remote;
+  if (photoIds().length && (changed || state!=='ayni' || Date.now()>S.photoAt)) return N.syncPhotos(JSON.stringify(photoIds()));
+  pushIfNeeded();
+};
+window.onPhotos = r => {
+  S.photoAt = r.kalan ? Date.now()+60000 : Infinity;
+  for (const id of r.inen) delete thumbs[id];
+  if (r.inen.length) refresh();
+  pushIfNeeded();
+};
+function pushIfNeeded(){
+  const c = canon(db);
+  if (S.remote===null || c===S.remote) return syncEnd('tamam');
+  S.sending = c; N.syncPush(c);
+}
+window.onPush = state => {
+  if (state==='tamam') { S.remote = S.sending; syncEnd('tamam'); if (canon(db)!==S.remote) setTimeout(tick,1000); }
+  else if (state==='cakisma') { S.busy = 0; setTimeout(()=>tick(true),500+Math.random()*1500); }
+  else syncEnd(state);
+};
+window.onSyncSetup = state => {
+  if (state!=='tamam') { if (F && F.kind==='sync') { F.err = SYNC_ERR[state]||SYNC_ERR.hata; F.wait = 0; render(true); } return; }
+  S.on = true; S.remote = null; S.busy = 0; S.state = ''; S.manual = 1;
+  if (F && F.kind==='sync') { F = null; stack.pop(); render(); }
+  toast('Eşitleme kuruldu'); tick(true);
+};
+setInterval(tick, 5000);
+
 function save(){
   if (loadFailed) return;
+  stamp();
+  clearTimeout(S.t); S.t = setTimeout(tick,1500);
   if (store.save(JSON.stringify(db)) === false) toast('Kaydedilemedi. Telefonda yer kalmamış olabilir.');
   syncReminders();
 }
@@ -337,14 +442,21 @@ const V = {
   },
   todo(r){ const t = db.todos.find(x=>x.id===r.id); if (!t) return null; return openForm('todo',t.id), V.form(cur()); },
   settings(){
-    return head('Yedek ve ayarlar')+`<main class="full"><h2><span>Yedek</span></h2><p class="hint">Verilerin yalnızca bu telefonda durur. Uygulama silinirse ya da telefon bozulursa ancak yedekten geri gelir. Yedek dosyasını Drive gibi telefon dışında bir yere kaydet.</p>
+    return head('Yedek ve ayarlar')+`<main class="full"><h2><span>Yedek</span></h2><p class="hint">${S.on?'Eşitleme açık olsa da arada yedek al: yanlışlıkla sildiğin kayıt öbür cihazdan da silinir.':'Verilerin yalnızca bu cihazda durur. Uygulama silinirse ya da cihaz bozulursa ancak yedekten geri gelir.'} Yedek dosyasını Drive gibi cihaz dışında bir yere kaydet.</p>
     <dl class="dl"><div><dt>Son yedek</dt><dd>${db.backupAt?fmt(iso(new Date(db.backupAt))):'Hiç alınmadı'}</dd></div></dl>
     <button class="btn" ${act('backup')}>Yedek al</button><button class="btn alt" ${act('restore')}>Yedekten geri yükle</button>
-    <h2><span>Bildirimler</span></h2>${N&&!N.canNotify()?`<p class="hint">Bildirim izni kapalı, hatırlatmalar gelmez.</p><button class="btn alt" ${act('askNotify')}>Bildirimlere izin ver</button>`:`<p class="hint">Saat vermediğin görevler ve dönem hatırlatmaları sabah 09:00'da gelir.</p>`}
-    <h2><span>Sürüm</span></h2><p class="hint">Ajandam 1.2. Yeni sürümler GitHub'dan kendiliğinden iner ve sonraki açılışta kullanılır. İnternet yalnızca bunun için kullanılır, kayıtların gönderilmez.</p>${N?`<button class="btn alt" ${act('checkUpdate')}>Güncellemeyi denetle</button>`:''}</main>`;
+    ${syncBox()}<h2><span>Bildirimler</span></h2>${N&&!N.canNotify()?`<p class="hint">Bildirim izni kapalı, hatırlatmalar gelmez.</p><button class="btn alt" ${act('askNotify')}>Bildirimlere izin ver</button>`:`<p class="hint">Saat vermediğin görevler ve dönem hatırlatmaları sabah 09:00'da gelir.</p>`}
+    <h2><span>Sürüm</span></h2><p class="hint">Ajandam 1.3. Yeni sürümler GitHub'dan kendiliğinden iner ve sonraki açılışta kullanılır. </p>${N?`<button class="btn alt" ${act('checkUpdate')}>Güncellemeyi denetle</button>`:''}</main>`;
   },
   form(r){ return FORM[F.kind](r); }
 };
+function syncBox(){
+  if (!N || !N.syncSetup) return '';
+  if (!S.on) return `<h2><span>Cihazlar arası eşitleme</span></h2><p class="hint">Bilgisayarda ve telefonda aynı kayıtları gör. Kayıtların, parolanla şifrelenip kendi gizli GitHub depona konur.</p><button class="btn alt" ${act('new','sync')}>Eşitlemeyi kur</button>`;
+  const bad = S.state && S.state!=='tamam', d = new Date(S.at);
+  return `<h2><span>Cihazlar arası eşitleme</span></h2><dl class="dl"><div><dt>Durum</dt><dd>${bad?'Bekliyor':S.at?'Eşitlendi, '+p2(d.getHours())+':'+p2(d.getMinutes()):'Bağlanıyor'}</dd></div><div><dt>Depo</dt><dd>${E(N.syncRepo())}</dd></div></dl>${bad?`<p class="hint">${SYNC_ERR[S.state]||SYNC_ERR.hata}</p>`:''}
+    <button class="btn alt" ${act('syncNow')}>Şimdi eşitle</button><button class="btn del" ${act('syncOff')}>Bu cihazda eşitlemeyi kapat</button>`;
+}
 const bydue = (a,b) => ((a.due||'9')+(a.time||'99')).localeCompare((b.due||'9')+(b.time||'99')) || a.ts-b.ts;
 const fab = (a,...x) => `<button class="fab" aria-label="Ekle" ${act(a,...x)}>${ic('plus')}</button>`;
 function stockCtl(i){
@@ -379,6 +491,7 @@ const sw = (k,t) => `<button type="button" class="sw ${F.val[k]?'on':''}" role="
 const formEnd = '<button class="btn" type="submit">Kaydet</button></form></main>';
 const formHead = t => head(t)+`<main class="full"><form id="form" novalidate>${F.err?`<p class="err" role="alert">${F.err}</p>`:''}`;
 const FORM = {
+  sync(){ const v = F.val, plain = 'autocomplete="off" autocapitalize="none" spellcheck="false"'; return formHead('Eşitlemeyi kur')+field('repo','Gizli depo',v.repo,{type:'url',attr:plain})+field('token','GitHub anahtarı',v.token,{type:'url',attr:plain+' placeholder="github_pat_…"',hint:'Yalnızca bu depoya yazma izni olan anahtar'})+field('pass','Eşitleme parolası',v.pass,{type:'url',attr:plain,hint:'En az 8 karakter. İki cihazda da aynısını gir. İlk girdiğin parola geçerli olur.'})+`<button class="btn" type="submit" ${F.wait?'disabled':''}>${F.wait?'Bağlanıyor…':'Eşitlemeyi başlat'}</button></form></main>`; },
   todo(){ const v = F.val; return formHead(F.id?'Görevi düzenle':'Yeni görev')+field('text','Ne yapılacak?',v.text)+`<div class="two">${field('due','Tarih',v.due,{type:'date'})}${field('time','Saat',v.time,{type:'time'})}</div><p class="hint">Tarih verirsen bildirim gelir. Saat boşsa sabah 09:00'da.</p><button class="btn" type="submit">Kaydet</button></form>${F.id?`<button class="btn del" ${act('del','todos',F.id)}>${ic('del')}Sil</button>`:''}</main>`; },
   period(){ const v = F.val; return formHead(F.id?'Dönemi düzenle':'Yeni dönem')+field('title','Adı',v.title,{hint:'Örneğin: Şu anki işim, İlişkimiz, Eski işim'})+field('start','Başlangıç tarihi',v.start,{type:'date'})+field('end','Bitiş tarihi',v.end,{type:'date',hint:'Hâlâ devam ediyorsa boş bırak.'})+sw('remind','Yıl dönümlerini ve 100. gün gibi günleri hatırlat')+formEnd; },
   sec(){ const v = F.val; return formHead(F.id?'Bölümü düzenle':'Yeni bölüm')+field('name','Bölüm adı',v.name,{hint:'Örneğin: Mutfak, Araba, Evraklar'})+field('a','Eşya sekmesinin adı',v.a,{hint:'Marka, model ve fotoğrafla kaydettiklerin'})+field('b','Malzeme sekmesinin adı',v.b,{hint:'Azaldıkça alınacaklara düşenler'})+`<button class="btn" type="submit">Kaydet</button></form>${F.id&&db.sections.length>1?`<button class="btn del" ${act('delSec',F.id)}>${ic('del')}Bölümü sil</button>`:''}</main>`; },
@@ -397,6 +510,7 @@ const FORM = {
   }
 };
 const DEF = {
+  sync:()=>({ repo:'oerkek/ajandam-veri', token:'', pass:'' }),
   todo:()=>({ text:'', due:'', time:'' }), period:()=>({ title:'', start:today(), end:'', remind:true }), sec:()=>({ name:'', a:'Eşyalar', b:'Malzemeler' }),
   item:()=>({ sec:db.sections[0].id, kind:'b', name:'', group:'', brand:'', model:'', size:'', note:'', photo:'', mode:'durum', st:'var', qty:0, min:0 })
 };
@@ -416,6 +530,12 @@ function submitForm(){
   if (k==='period'){ if (!v.title) F.err = 'Döneme bir ad ver.'; else if (!v.start) F.err = 'Başlangıç tarihini seç.'; else if (v.end && v.end < v.start) F.err = 'Bitiş tarihi başlangıçtan önce olamaz.'; }
   if (k==='sec'){ if (!v.name) F.err = 'Bölüme bir ad ver.'; v.a = v.a||'Eşyalar'; v.b = v.b||'Malzemeler'; }
   if (k==='item'){ if (!v.name) F.err = 'Adını yaz.'; v.qty = Math.max(0,Math.floor(+v.qty||0)); v.min = Math.max(0,Math.floor(+v.min||0)); }
+  if (k==='sync'){
+    v.repo = v.repo.replace(/^https?:\/\/github\.com\//,'').replace(/(\.git)?\/?$/,'');
+    if (!/^[\w.-]+\/[\w.-]+$/.test(v.repo)) F.err = 'Depoyu kullanıcı/depo biçiminde yaz.'; else if (!/^\w{20,}$/.test(v.token)) F.err = 'GitHub anahtarını eksiksiz yapıştır.'; else if (v.pass.length<8) F.err = 'Parola en az 8 karakter olmalı.';
+    if (!F.err) { F.wait = 1; N.syncSetup(v.repo,v.token,v.pass); }
+    return render(true);
+  }
   if (F.err) return render(true);
   if (F.newPhoto){ const pid = uid(); if (store.putPhoto(pid,F.newPhoto)===false) { F.err = 'Fotoğraf kaydedilemedi. Telefonda yer kalmamış olabilir.'; return render(true); } v.photo = pid; }
   const c = db[COL[k]], old = F.id && c.find(x=>x.id===F.id);
@@ -487,6 +607,8 @@ const A = {
   sheet(x){ const f = sheetFns[x]; if (f && document.getElementById('bq')) { if (f()!==true) closeSheet(); } else { closeSheet(); f && f(); } },
   undo(){ const f = undoFn; $toast.className=''; undoFn=null; f && f(); },
   askNotify(){ N.askNotify(); },
+  syncNow(){ toast('Eşitleniyor…'); S.manual = 1; S.busy = 0; tick(true); },
+  syncOff(){ sheet('Eşitleme kapatılsın mı?','<p class="hint">Kayıtlar bu cihazda ve depoda kalır, ama buradaki değişiklikler artık öbür cihaza gitmez.</p>',[['Eşitlemeyi kapat',()=>{ N.syncOff(); S.on = false; render(true); }],['Vazgeç',()=>{},'alt']]); },
   checkUpdate(){ toast('Denetleniyor…'); N.checkUpdate(); },
   backup(){
     const ph = {}; for (const i of db.items) if (i.photo) { const b = store.getPhoto(i.photo); if (b) ph[i.photo] = b; }
@@ -499,7 +621,7 @@ const A = {
 window.onBackup = ok => { if (ok) { db.backupAt = Date.now(); save(); render(true); toast('Yedek kaydedildi'); } else toast('Yedek kaydedilemedi. Tekrar dene.'); };
 window.onRestore = s => {
   let j, d; try { j = JSON.parse(s); if (j.app!=='ajandam') throw 0; d = clean(j.data); } catch(e){ return toast('Bu dosya bir Ajandam yedeği değil ya da bozuk.'); }
-  sheet('Yedek geri yüklensin mi?',`<p class="hint">Yedek tarihi: ${fmt(iso(new Date(+j.ts||Date.now())))}. İçinde ${d.notes.length} not, ${d.todos.length} görev, ${d.periods.length} dönem ve ${d.items.length} ürün var.</p><p class="err">Şu an telefondaki kayıtların tamamının yerine geçer.</p>`,
+  sheet('Yedek geri yüklensin mi?',`<p class="hint">Yedek tarihi: ${fmt(iso(new Date(+j.ts||Date.now())))}. İçinde ${d.notes.length} not, ${d.todos.length} görev, ${d.periods.length} dönem ve ${d.items.length} ürün var.</p><p class="err">Şu anki kayıtların tamamının yerine geçer${S.on?', öbür cihazda da':''}.</p>`,
    [['Geri yükle',()=>{
      for (const i of d.items) if (i.photo && !(typeof (j.photos||{})[i.photo]==='string' && /^[A-Za-z0-9+/=]+$/.test(j.photos[i.photo]) && store.putPhoto(i.photo,j.photos[i.photo])!==false)) i.photo = '';
      for (const k in thumbs) delete thumbs[k]; loadFailed = false; stack = [{v:'home'}]; const before = JSON.stringify(db); db = d; save(); render(); toast('Yedek geri yüklendi',()=>{ db = JSON.parse(before); save(); render(); }); }],['Vazgeç',()=>{},'alt']]);
@@ -546,12 +668,13 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('keydown', e => { if (e.key==='Escape') goBack(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { clearTimeout(render.s); save(); }
+  if (document.hidden) { clearTimeout(render.s); save(); tick(true); }
+  else if (S.on && (tick(true),0)) ;
   else if (N && stack.length===1 && !$sheet.className && N.updatePending()) N.applyUpdate();
   else if (render.day!==today() && cur().v!=='form' && cur().v!=='note') render(true); // gece yarısından sonra sayaçlar güncellensin
 });
 (() => { const s = N && N.getDraft(); if (s) { try { F = JSON.parse(s); stack = [{v:'home'},{v:'form'}]; toast('Yarım kalan kayıt geri açıldı'); } catch(e){ F = null; } } })();
-render(); syncReminders();
+takeSnap(); render(); syncReminders(); tick(true);
 if (loadFailed) sheet('Kayıtlar açılamadı','<p class="hint">Kayıt dosyası okunamadı. Dosyaya dokunulmadı. Yedeğin varsa geri yükleyebilirsin.</p>',[['Yedekten geri yükle',()=>A.restore()],['Kapat',()=>{},'alt']]);
 if (N) N.ready();
 </script></body></html>
